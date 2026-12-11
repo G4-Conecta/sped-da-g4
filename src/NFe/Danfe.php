@@ -177,6 +177,25 @@ class Danfe extends DaCommon
      * @var float|null
      */
     protected $folgaFolha1;
+    /**
+     * Quando true, os dados adicionais não cabem na folha 1 sem invadir os quadros acima e são
+     * impressos no fim da última folha de itens (ou em uma folha extra).
+     *
+     * @var bool
+     */
+    protected $adiarDadosAdicionais = false;
+    /**
+     * Altura real do cabeçalho medida na primeira montagem (usada na contagem de folhas).
+     *
+     * @var float|null
+     */
+    protected $hCabecalhoReal;
+    /**
+     * Página atualmente em montagem.
+     *
+     * @var int
+     */
+    protected $paginaAtual = 1;
     /*
      * NF-e processada
      *
@@ -549,19 +568,56 @@ class Danfe extends DaCommon
     {
         $this->ajusteFolha1 = 0.0;
         $this->folgaFolha1 = null;
+        $this->adiarDadosAdicionais = false;
+        $this->hCabecalhoReal = null;
         $this->qtdeItensProc = 0;
         $this->montaFolhas($logo);
-        if ($this->folgaFolha1 !== null && abs($this->folgaFolha1) >= 0.1) {
-            $this->ajusteFolha1 = $this->folgaFolha1;
+        if (($this->folgaFolha1 !== null && abs($this->folgaFolha1) >= 0.1) || $this->adiarDadosAdicionais) {
+            $this->ajusteFolha1 = (float) $this->folgaFolha1;
             $this->qtdeItensProc = 0;
             $this->montaFolhas($logo);
         }
     }
 
     /**
+     * Indica se a subclasse permite adiar os dados adicionais para a última folha quando não
+     * houver espaço livre na folha 1 após os quadros de transporte.
+     *
+     * @return bool
+     */
+    protected function podeAdiarDadosAdicionais()
+    {
+        return false;
+    }
+
+    /**
+     * Posição vertical do rodapé respeitando a margem inferior configurada.
+     *
+     * @return float
+     */
+    protected function yRodape()
+    {
+        return $this->maxH - ($this->marginf + 2);
+    }
+
+    /**
+     * Posição vertical do título de dados adicionais respeitando a margem inferior configurada.
+     *
+     * @param float|null $h
+     * @return float
+     */
+    protected function yDadosAdicionais($h = null)
+    {
+        $altura = $h === null ? $this->hdadosadic : $h;
+
+        return $this->maxH - ($this->marginf + 5 + $altura);
+    }
+
+    /**
      * Registra, na folha 1, quanto a grade de itens pode crescer (ou encolher) além de $hmax:
      * os dados adicionais ficam presos ao pé da folha (dadosAdicionais) e a grade ocupa o
-     * título, 3 mm, mais a caixa de $hmax + 1.
+     * título, 3 mm, mais a caixa de $hmax + 1. Quando os quadros acima invadem a área de dados
+     * adicionais e podeAdiarDadosAdicionais() é true, adia os dados adicionais para a última folha.
      *
      * @param float $y
      * @param float $hmax
@@ -571,8 +627,79 @@ class Danfe extends DaCommon
     protected function medirFolha1($y, $hmax, $pag)
     {
         if ((int) $pag === 1) {
-            $yDadosAdicionais = $this->maxH - (7 + $this->hdadosadic);
-            $this->folgaFolha1 = ($yDadosAdicionais - 4 - $y) - $hmax;
+            $yDadosAdicionais = $this->yDadosAdicionais();
+            if ($this->podeAdiarDadosAdicionais() && $y > $yDadosAdicionais) {
+                $this->adiarDadosAdicionais = true;
+                $yLimite = $this->yRodape();
+            } else {
+                $yLimite = $yDadosAdicionais;
+            }
+            $this->folgaFolha1 = ($yLimite - 4 - $y) - $hmax;
+        }
+    }
+
+    /**
+     * Verifica se todos os itens a partir de $nInicial cabem numa grade de altura $hmax.
+     *
+     * @param int $nInicial
+     * @param float $hmax
+     * @param float $hCabecItens
+     * @return bool
+     */
+    protected function itensRestantesCabem($nInicial, $hmax, $hCabecItens)
+    {
+        $hUsado = $hCabecItens;
+        for ($i = $nInicial; $i < $this->det->length; $i++) {
+            $hUsado += $this->calculeHeight($this->det->item($i), false);
+            if (($hmax + 1 - $hUsado) < 1) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Conta o total exato de páginas quando os dados adicionais foram adiados da folha 1.
+     *
+     * @param float $hDispo1
+     * @param float $hDispo2
+     * @param float $hCabecItens
+     * @return int
+     */
+    protected function contarPaginasComDadosAdicionaisAdiados($hDispo1, $hDispo2, $hCabecItens)
+    {
+        $tot = $this->det->length;
+        $idx = 0;
+        $hUsado = $hCabecItens;
+        while ($idx < $tot) {
+            $h = $this->calculeHeight($this->det->item($idx), false);
+            if (($hDispo1 + 1 - ($hUsado + $h)) < 1) {
+                break;
+            }
+            $hUsado += $h;
+            $idx++;
+        }
+
+        $hHeader = $this->hCabecalhoReal !== null ? $this->hCabecalhoReal : $this->hCabecalho;
+        $hComAdic = $this->yDadosAdicionais() - 4 - ($this->margsup + $hHeader + 1);
+        $pag = 2;
+        while (true) {
+            if ($idx >= $tot || $this->itensRestantesCabem($idx, $hComAdic, $hCabecItens)) {
+                return $pag;
+            }
+            $hUsado = $hCabecItens;
+            $avancou = 0;
+            while ($idx < $tot) {
+                $h = $this->calculeHeight($this->det->item($idx), false);
+                if ($avancou > 0 && ($hDispo2 + 1 - ($hUsado + $h)) < 1) {
+                    break;
+                }
+                $hUsado += $h;
+                $idx++;
+                $avancou++;
+            }
+            $pag++;
         }
     }
 
@@ -772,8 +899,12 @@ class Danfe extends DaCommon
             $i++;
         } //fim da soma das areas de itens usadas
         $qtdeItens = $i; //controle da quantidade de itens no DANFE
+        if ($this->adiarDadosAdicionais) {
+            $totPag = $this->contarPaginasComDadosAdicionaisAdiados($hDispo1, $hDispo2, $hCabecItens);
+        }
         //montagem da primeira página
         $pag = 1;
+        $this->paginaAtual = 1;
 
         $x = $this->margesq;
         $y = $this->margsup;
@@ -782,10 +913,12 @@ class Danfe extends DaCommon
             $y = $this->canhoto($this->margesq, $this->margsup);
         } else {
             $this->canhoto($this->margesq, $this->margsup);
-            $x = 25;
+            $x = $this->margesq + $this->wCanhoto;
         }
         //coloca o cabeçalho
+        $yAntesHeader = $y;
         $y = $this->header($x, $y, $pag, $totPag);
+        $this->hCabecalhoReal = $y - $yAntesHeader;
         //coloca os dados do destinatário
         $y = $this->destinatarioDANFE($x, $y + 1);
         //coloca os dados do local de retirada
@@ -836,7 +969,11 @@ class Danfe extends DaCommon
             $y += 4;
         }
         //coloca os dados adicionais da NFe
-        $y = $this->dadosAdicionais($x, $y, $this->hdadosadic);
+        $dadosAdicionaisImpressos = false;
+        if (!$this->adiarDadosAdicionais) {
+            $y = $this->dadosAdicionais($x, $y, $this->hdadosadic);
+            $dadosAdicionaisImpressos = true;
+        }
         //coloca o rodapé da página
         if ($this->orientacao === 'P') {
             $this->rodape($xInic);
@@ -846,6 +983,7 @@ class Danfe extends DaCommon
 
         //loop para páginas seguintes
         for ($n = 2; $n <= $totPag; $n++) {
+            $this->paginaAtual = $n;
             // fixa as margens
             $this->pdf->setMargins($this->margesq, $this->margsup);
             //adiciona nova página
@@ -859,16 +997,33 @@ class Danfe extends DaCommon
             $y = $this->margsup;
             //coloca o cabeçalho na página adicional
             $y = $this->header($x, $y, $n, $totPag);
-            //coloca os itens na página adicional
-            $y = $this->itens($x, $y + 1, $nInicial, $hDispo2, $n, $totPag, $hCabecItens);
+            $hItens = $hDispo2;
+            $imprimirAdicNestaPagina = false;
+            if ($this->adiarDadosAdicionais && !$dadosAdicionaisImpressos) {
+                $hComAdic = $this->yDadosAdicionais() - 4 - ($y + 1);
+                if ($this->qtdeItensProc >= $qtdeItens) {
+                    $imprimirAdicNestaPagina = true;
+                } elseif ($this->itensRestantesCabem($nInicial, $hComAdic, $hCabecItens)) {
+                    $hItens = $hComAdic;
+                    $imprimirAdicNestaPagina = true;
+                }
+            }
+            if ($this->qtdeItensProc < $qtdeItens) {
+                //coloca os itens na página adicional
+                $y = $this->itens($x, $y + 1, $nInicial, $hItens, $n, $totPag, $hCabecItens);
+            }
+            if ($imprimirAdicNestaPagina) {
+                $this->dadosAdicionais($x, $y, $this->hdadosadic);
+                $dadosAdicionaisImpressos = true;
+            }
             //coloca o rodapé da página
             if ($this->orientacao === 'P') {
                 $this->rodape($this->margesq);
             } else {
                 $this->rodape($this->margesq);
             }
-            //se estiver na última página e ainda restar itens para inserir, adiciona mais uma página
-            if ($n == $totPag && $this->qtdeItensProc < $qtdeItens) {
+            //se estiver na última página e ainda restar itens ou dados adicionais, adiciona mais uma página
+            if ($n == $totPag && ($this->qtdeItensProc < $qtdeItens || !$dadosAdicionaisImpressos)) {
                 $totPag++;
             }
         }
@@ -1376,57 +1531,11 @@ class Danfe extends DaCommon
         }
         $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'B', 'C', 0, '');
         //####################################################################################
-        //INSCRIÇÃO ESTADUAL
-        $w     = round($maxW * 0.250, 0);
+        //INSCRIÇÃO ESTADUAL, MUNICIPAL, DO SUBSTITUTO E CNPJ
         $y     += $h;
         $oldY  += $h;
         $x     = $oldX;
-        $texto = 'INSCRIÇÃO ESTADUAL';
-        $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
-        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'T', 'L', 1, '');
-        $texto = $this->getTagValue($this->emit, "IE");
-        $aFont = ['font' => $this->fontePadrao, 'size' => 10, 'style' => 'B'];
-        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'B', 'C', 0, '');
-        //INSCRIÇÃO MUNICIPAL
-        $x     += $w;
-        $texto = 'INSCRIÇÃO MUNICIPAL';
-        $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
-        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'T', 'L', 1, '');
-        $texto = $this->getTagValue($this->emit, "IM");
-        $aFont = ['font' => $this->fontePadrao, 'size' => 10, 'style' => 'B'];
-        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'B', 'C', 0, '');
-        //INSCRIÇÃO ESTADUAL DO SUBST. TRIBUT.
-        $x     += $w;
-        $texto = 'INSCRIÇÃO ESTADUAL DO SUBST. TRIBUT.';
-        $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
-        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'T', 'L', 1, '');
-        $texto = !empty($this->emit->getElementsByTagName("IEST")->item(0)->nodeValue)
-            ? $this->emit->getElementsByTagName("IEST")->item(0)->nodeValue
-            : '';
-        $aFont = ['font' => $this->fontePadrao, 'size' => 10, 'style' => 'B'];
-        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'B', 'C', 0, '');
-        //CNPJ
-        $x     += $w;
-        $w     = ($maxW - (3 * $w));
-        $texto = 'CNPJ / CPF';
-        $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
-        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'T', 'L', 1, '');
-        //Pegando valor do CPF/CNPJ
-        if (!empty($this->emit->getElementsByTagName("CNPJ")->item(0)->nodeValue)) {
-            $texto = $this->formatField(
-                $this->emit->getElementsByTagName("CNPJ")->item(0)->nodeValue,
-                "##.###.###/####-##"
-            );
-        } else {
-            $texto = !empty($this->emit->getElementsByTagName("CPF")->item(0)->nodeValue)
-                ? $this->formatField(
-                    $this->emit->getElementsByTagName("CPF")->item(0)->nodeValue,
-                    "###.###.###-##"
-                )
-                : '';
-        }
-        $aFont = ['font' => $this->fontePadrao, 'size' => 10, 'style' => 'B'];
-        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'B', 'C', 0, '');
+        $this->linhaInscricoes($x, $y, $maxW, $h);
 
         //####################################################################################
         //Indicação de NF Homologação, cancelamento e falta de protocolo
@@ -1479,6 +1588,76 @@ class Danfe extends DaCommon
 
         return $oldY;
     } //fim header
+
+    /**
+     * Linha de inscrições do emitente abaixo da natureza da operação.
+     *
+     * @param float $x
+     * @param float $y
+     * @param float $maxW
+     * @param float $h
+     * @return void
+     */
+    protected function linhaInscricoes($x, $y, $maxW, $h)
+    {
+        //INSCRIÇÃO ESTADUAL
+        $w     = round($maxW * 0.250, 0);
+        $texto = 'INSCRIÇÃO ESTADUAL';
+        $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
+        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'T', 'L', 1, '');
+        $texto = $this->getTagValue($this->emit, "IE");
+        $aFont = ['font' => $this->fontePadrao, 'size' => 10, 'style' => 'B'];
+        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'B', 'C', 0, '');
+        //INSCRIÇÃO MUNICIPAL
+        $x     += $w;
+        $texto = 'INSCRIÇÃO MUNICIPAL';
+        $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
+        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'T', 'L', 1, '');
+        $texto = $this->getTagValue($this->emit, "IM");
+        $aFont = ['font' => $this->fontePadrao, 'size' => 10, 'style' => 'B'];
+        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'B', 'C', 0, '');
+        //INSCRIÇÃO ESTADUAL DO SUBST. TRIBUT.
+        $x     += $w;
+        $texto = 'INSCRIÇÃO ESTADUAL DO SUBST. TRIBUT.';
+        $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
+        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'T', 'L', 1, '');
+        $texto = !empty($this->emit->getElementsByTagName("IEST")->item(0)->nodeValue)
+            ? $this->emit->getElementsByTagName("IEST")->item(0)->nodeValue
+            : '';
+        $aFont = ['font' => $this->fontePadrao, 'size' => 10, 'style' => 'B'];
+        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'B', 'C', 0, '');
+        //CNPJ
+        $x     += $w;
+        $w     = ($maxW - (3 * $w));
+        $texto = 'CNPJ / CPF';
+        $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
+        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'T', 'L', 1, '');
+        $texto = $this->documentoEmitente();
+        $aFont = ['font' => $this->fontePadrao, 'size' => 10, 'style' => 'B'];
+        $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'B', 'C', 0, '');
+    }
+
+    /**
+     * CNPJ ou CPF do emitente, formatado.
+     *
+     * @return string
+     */
+    protected function documentoEmitente()
+    {
+        if (!empty($this->emit->getElementsByTagName("CNPJ")->item(0)->nodeValue)) {
+            return $this->formatField(
+                $this->emit->getElementsByTagName("CNPJ")->item(0)->nodeValue,
+                "##.###.###/####-##"
+            );
+        }
+
+        return !empty($this->emit->getElementsByTagName("CPF")->item(0)->nodeValue)
+            ? $this->formatField(
+                $this->emit->getElementsByTagName("CPF")->item(0)->nodeValue,
+                "###.###.###-##"
+            )
+            : '';
+    }
 
     /**
      * destinatarioDANFE
@@ -2477,7 +2656,7 @@ class Danfe extends DaCommon
         //NOME / RAZÃO SOCIAL
         $w1    = $maxW * 0.29;
         $y     += 3;
-        $texto = 'NOME / RAZÃO SOCIAL';
+        $texto = $this->rotulo('transporte.nome', 'NOME / RAZÃO SOCIAL');
         $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
         $this->pdf->textBox($x, $y, $w1, $h, $texto, $aFont, 'T', 'L', 1, '');
         if (isset($this->transporta)) {
@@ -2492,7 +2671,7 @@ class Danfe extends DaCommon
         //FRETE POR CONTA
         $x     += $w1;
         $w2    = $maxW * 0.15;
-        $texto = 'FRETE';
+        $texto = $this->rotulo('transporte.frete', 'FRETE');
         $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
         $this->pdf->textBox($x, $y, $w2, $h, $texto, $aFont, 'T', 'L', 1, '');
         $tipoFrete = !empty($this->transp->getElementsByTagName("modFrete")->item(0)->nodeValue)
@@ -3818,16 +3997,13 @@ class Danfe extends DaCommon
      */
     protected function dadosAdicionais($x, $y, $h)
     {
-        $y = $this->maxH - (7 + $h);
+        $y = $this->yDadosAdicionais($h);
         //$y = $this->maxH - 20;
         //##################################################################################
         //DADOS ADICIONAIS
         $texto = "DADOS ADICIONAIS";
-        if ($this->orientacao == 'P') {
-            $w = $this->wPrint;
-        } else {
-            $w = $this->wPrint - $this->wCanhoto;
-        }
+        $wTotal = $this->larguraDadosAdicionais();
+        $w = $wTotal;
         $aFont = ['font' => $this->fontePadrao, 'size' => 7, 'style' => 'B'];
         $this->pdf->textBox($x, $y, $w, 8, $texto, $aFont, 'T', 'L', 0, '');
 
@@ -3850,11 +4026,7 @@ class Danfe extends DaCommon
         }
         $x += $w;
         $y -= 1;
-        if ($this->orientacao === 'P') {
-            $w = $this->wPrint - $w;
-        } else {
-            $w = $this->wPrint - $w - $this->wCanhoto;
-        }
+        $w = $wTotal - $w;
         $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => 'B'];
         $this->pdf->textBox($x, $y, $w, $h, $texto, $aFont, 'T', 'L', 1, '');
         //inserir texto informando caso de contingência
@@ -3898,6 +4070,32 @@ class Danfe extends DaCommon
     }
 
     /**
+     * Rótulo de um campo; subclasses trocam o texto sem redesenhar o quadro.
+     *
+     * @param string $chave identificador do campo, como transporte.frete
+     * @param string $padrao rótulo desta Danfe
+     * @return string
+     */
+    protected function rotulo($chave, $padrao)
+    {
+        return $padrao;
+    }
+
+    /**
+     * Largura do quadro de dados adicionais (informações complementares e reservado ao fisco).
+     *
+     * @return float
+     */
+    protected function larguraDadosAdicionais()
+    {
+        if ($this->orientacao === 'P' || $this->paginaAtual > 1) {
+            return $this->wPrint;
+        }
+
+        return $this->wPrint - $this->wCanhoto;
+    }
+
+    /**
      * rodape
      * Monta o rodapé no final da DANFE com a data/hora de impressão e informações
      * sobre a API NfePHP
@@ -3908,12 +4106,13 @@ class Danfe extends DaCommon
      */
     protected function rodape($x)
     {
-        $y = $this->maxH - 4;
-        if ($this->orientacao == 'P') {
+        $y = $this->yRodape();
+        if ($this->orientacao == 'P' || $this->paginaAtual > 1) {
             $w = $this->wPrint;
+            $x = $this->margesq;
         } else {
             $w = $this->wPrint - $this->wCanhoto;
-            $x = $this->wCanhoto;
+            $x = $this->margesq + $this->wCanhoto;
         }
         $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => 'I'];
         $texto = "Impresso em " . date('d/m/Y') . " as " . date('H:i:s')
@@ -3971,11 +4170,9 @@ class Danfe extends DaCommon
         if ($this->orientacao == 'P') {
             $w = round($this->wPrint * 0.81, 0);
         } else {
-            //linha separadora do canhoto - 238
-            //posicao altura
-            $y = $this->wPrint - 85;
-            //altura
-            $w = $this->wPrint - 85 - 24;
+            //linha separadora do canhoto respeitando margens superior e inferior
+            $y = $this->maxH - $this->marginf;
+            $w = ($this->maxH - $this->marginf) - ($oldY + 20);
         }
         $h = 10;
         //desenha caixa
@@ -4055,8 +4252,8 @@ class Danfe extends DaCommon
             $this->pdf->textBox($x1, $y, $w1, 18, $texto, $aFont, 'C', 'C', 1, '');
             //DATA DO RECEBIMENTO
             $texto = "DATA DO RECEBIMENTO";
-            $y     = $this->wPrint - 85;
-            $x     = 12;
+            $y     = $this->maxH - $this->marginf;
+            $x     = $oldX + 10;
             $w2    = round($this->wPrint * 0.17, 0); //35;
             $aFont = ['font' => $this->fontePadrao, 'size' => 6, 'style' => ''];
             $this->pdf->textBox90($x, $y, $w2, 8, $texto, $aFont, 'T', 'L', 1, '');
@@ -4066,7 +4263,7 @@ class Danfe extends DaCommon
             $texto = "IDENTIFICAÇÃO E ASSINATURA DO RECEBEDOR";
             $aFont = ['font' => $this->fontePadrao, 'size' => 5.7, 'style' => ''];
             $x     = $this->pdf->textBox90($x, $y, $w3, 8, $texto, $aFont, 'T', 'L', 1, '');
-            $this->pdf->dashedVLine(22, $oldY, 0.1, $this->wPrint, 69);
+            $this->pdf->dashedVLine($oldX + 20, $oldY, 0.1, $this->hPrint, 69);
 
             return $x;
         }
